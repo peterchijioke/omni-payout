@@ -170,12 +170,69 @@ export interface WebhookDeduplicationConfig {
 
 export type IdempotencyState = 'IN_PROGRESS' | 'COMPLETED' | 'AMBIGUOUS';
 
+export type AmbiguousResolutionDecision =
+  | 'CONFIRM_SUCCESSFUL'
+  | 'CONFIRM_FAILED'
+  | 'RELEASE_FOR_RETRY';
+
+export interface AmbiguousResolutionAudit {
+  decision: AmbiguousResolutionDecision;
+  resolvedBy: string;
+  reason: string;
+  resolvedAt: number;
+  providerStatusChecked?: boolean;
+  providerStatusObserved?: PayoutStatus;
+}
+
 export interface IdempotencyRecord {
   fingerprint: string;
   state?: IdempotencyState;
   rail?: PayoutRail;
   updatedAt?: number;
   result?: DisburseResult;
+  resolution?: AmbiguousResolutionAudit;
+}
+
+export interface ResolveAmbiguousParams {
+  reference: string;
+  decision: AmbiguousResolutionDecision;
+  /** Operator identifier (email, user ID, or service name) recorded for auditability. */
+  resolvedBy: string;
+  /** Human-readable explanation of how the outcome was verified. */
+  reason: string;
+  /** Optional rail override if not present on the stored IdempotencyRecord. */
+  rail?: PayoutRail;
+  /** Optional provider transaction ID to attach to the resolved result. */
+  transactionId?: string;
+  /** Optional amount to attach when confirming a terminal result. */
+  amount?: number;
+  /** Optional currency to attach when confirming a terminal result. */
+  currency?: string;
+  /**
+   * When true, queries the provider's status API before applying the resolution and refuses
+   * conflicting decisions (e.g. blocks RELEASE_FOR_RETRY if the provider already shows SUCCESSFUL/PENDING).
+   */
+  verifyWithProvider?: boolean;
+}
+
+export interface ResolveAmbiguousResult {
+  reference: string;
+  rail?: PayoutRail;
+  previousState: 'AMBIGUOUS';
+  newState: 'COMPLETED' | 'RELEASED';
+  decision: AmbiguousResolutionDecision;
+  resolvedBy: string;
+  reason: string;
+  resolvedAt: Date;
+  providerStatusChecked: boolean;
+  providerStatusObserved?: PayoutStatus;
+  result?: DisburseResult;
+}
+
+export interface StaleAmbiguousPayout {
+  record: LocalLedgerRecord;
+  ageMs: number;
+  slaMs: number;
 }
 
 /**
@@ -203,6 +260,8 @@ export interface PayoutTelemetryEvent {
   type:
     | 'disburse.success'
     | 'disburse.failed'
+    | 'disburse.ambiguous'
+    | 'ambiguous.resolved'
     | 'disburse.failover'
     | 'disburse.retry'
     | 'circuit.state_change'
@@ -286,6 +345,8 @@ export interface LocalLedgerRecord {
   currency: string;
   status: PayoutStatus | 'AMBIGUOUS';
   transactionId?: string;
+  /** Timestamp when the payout entered its current state (used by `findStaleAmbiguous`). */
+  updatedAt?: Date;
 }
 
 export interface ReconciliationMatch {

@@ -10,6 +10,7 @@ import {
   PayoutAmbiguousError,
   PayoutProviderError,
   canTransitionStatus,
+  findStaleAmbiguous,
   formatSettlementsCsv,
   matchAccountNames,
   reconcileBatch,
@@ -20,6 +21,7 @@ import {
   withRetry,
 } from './utils';
 import {
+  AmbiguousResolutionAudit,
   BankResolutionResult,
   DisburseParams,
   DisburseResult,
@@ -38,10 +40,13 @@ import {
   RailLimit,
   ReconcileOptions,
   ReconciliationReport,
+  ResolveAmbiguousParams,
+  ResolveAmbiguousResult,
   RetryConfig,
   RoutingRule,
   SettlementExportParams,
   SettlementRecord,
+  StaleAmbiguousPayout,
   WebhookDeduplicationConfig,
   WebhookEvent,
   WebhookStore,
@@ -388,14 +393,34 @@ export class OmniPayoutEngine {
                   { fingerprint, state: 'COMPLETED', rail: origRail, updatedAt: Date.now(), result: reconciled },
                   this.#idempotencyTtlMs
                 );
+                this.emit({
+                  type: 'ambiguous.resolved',
+                  rail: origRail,
+                  reference: refKey,
+                  message: `Auto-resolved AMBIGUOUS payout via provider status lookup: ${reconciled.status}`,
+                });
                 return reconciled;
               }
             } catch (statusErr: any) {
               if (!(statusErr instanceof PayoutProviderError && statusErr.statusCode === 404)) {
+                this.emit({
+                  type: 'disburse.ambiguous',
+                  rail: origRail,
+                  reference: refKey,
+                  errorCode: 'AMBIGUOUS_TIMEOUT',
+                  message: 'Prior instance left payout in AMBIGUOUS state; manual resolution or reconciliation required',
+                });
                 throw new PayoutAmbiguousError(origRail, refKey, 'prior instance left payout in AMBIGUOUS state');
               }
             }
           } else {
+            this.emit({
+              type: 'disburse.ambiguous',
+              rail: origRail,
+              reference: refKey,
+              errorCode: 'AMBIGUOUS_TIMEOUT',
+              message: 'Prior instance left payout in AMBIGUOUS state; manual resolution or reconciliation required',
+            });
             throw new PayoutAmbiguousError(origRail, refKey, 'prior instance left payout in AMBIGUOUS state');
           }
         }
@@ -607,6 +632,14 @@ export class OmniPayoutEngine {
               this.#idempotencyTtlMs
             );
           }
+          this.emit({
+            type: 'disburse.ambiguous',
+            rail,
+            reference: refKey,
+            latencyMs,
+            errorCode: 'AMBIGUOUS_TIMEOUT',
+            message: lastError.message,
+          });
           throw new PayoutAmbiguousError(rail, params.reference, lastError.message);
         }
 
@@ -1074,5 +1107,217 @@ export class OmniPayoutEngine {
    */
   formatSettlementsCsv(records: SettlementRecord[]): string {
     return formatSettlementsCsv(records);
+  }
+
+  /**
+   * Safe manual resolution path for a payout stuck in `AMBIGUOUS` state in `IdempotencyStore`.
+   * Requires operator attribution (`resolvedBy` + `reason`), refuses to touch non-`AMBIGUOUS` records,
+   * and can optionally re-verify status against the provider API before applying the decision.
+   */
+  async resolveAmbiguous(params: ResolveAmbiguousParams): Promise<ResolveAmbiguousResult> {
+    if (!this.#idempotencyStore) {
+      throw new PayoutProviderError({
+        message: 'resolveAmbiguous requires an idempotencyStore to be configured',
+        rail: params.rail || 'STRIPE_CONNECT',
+        code: 'VALIDATION_ERROR',
+        isAmbiguous: false,
+        retryable: false,
+      });
+    }
+
+    const refKey = (params.reference || '').trim();
+    const resolvedBy = (params.resolvedBy || '').trim();
+    const reason = (params.reason || '').trim();
+    const validDecisions = new Set(['CONFIRM_SUCCESSFUL', 'CONFIRM_FAILED', 'RELEASE_FOR_RETRY']);
+
+    if (!refKey || !resolvedBy || !reason || !validDecisions.has(params.decision)) {
+      throw new PayoutProviderError({
+        message: 'reference, resolvedBy, reason, and a valid decision (CONFIRM_SUCCESSFUL | CONFIRM_FAILED | RELEASE_FOR_RETRY) are required',
+        rail: params.rail || 'STRIPE_CONNECT',
+        code: 'VALIDATION_ERROR',
+        isAmbiguous: false,
+        retryable: false,
+      });
+    }
+
+    const existing = await this.#idempotencyStore.get(refKey);
+    const rail = params.rail || existing?.rail;
+
+    if (!existing) {
+      throw new PayoutProviderError({
+        message: `No idempotency record found for reference "${refKey}"`,
+        rail: rail || 'STRIPE_CONNECT',
+        code: 'VALIDATION_ERROR',
+        isAmbiguous: false,
+        retryable: false,
+      });
+    }
+
+    if (existing.state !== 'AMBIGUOUS') {
+      throw new PayoutProviderError({
+        message: `Cannot resolve reference "${refKey}": current state is ${existing.state || 'UNKNOWN'}, expected AMBIGUOUS`,
+        rail: rail || 'STRIPE_CONNECT',
+        code: 'IDEMPOTENCY_CONFLICT',
+        isAmbiguous: false,
+        retryable: false,
+      });
+    }
+
+    let providerStatusChecked = false;
+    let providerStatusObserved: PayoutStatus | undefined;
+
+    if (params.verifyWithProvider && rail) {
+      try {
+        const live = await this.getPayoutStatus({
+          transactionId: params.transactionId || refKey,
+          reference: refKey,
+          rail,
+        });
+        providerStatusChecked = true;
+        providerStatusObserved = live.status;
+
+        if (
+          (params.decision === 'RELEASE_FOR_RETRY' || params.decision === 'CONFIRM_FAILED') &&
+          (live.status === 'SUCCESSFUL' || live.status === 'PENDING')
+        ) {
+          throw new PayoutProviderError({
+            message: `Refusing ${params.decision} for "${refKey}": provider ${rail} reports payout is ${live.status}`,
+            rail,
+            code: 'IDEMPOTENCY_CONFLICT',
+            isAmbiguous: false,
+            retryable: false,
+          });
+        }
+        if (params.decision === 'CONFIRM_SUCCESSFUL' && live.status === 'FAILED') {
+          throw new PayoutProviderError({
+            message: `Refusing CONFIRM_SUCCESSFUL for "${refKey}": provider ${rail} reports payout FAILED`,
+            rail,
+            code: 'IDEMPOTENCY_CONFLICT',
+            isAmbiguous: false,
+            retryable: false,
+          });
+        }
+      } catch (err: any) {
+        if (err instanceof PayoutProviderError && err.code === 'IDEMPOTENCY_CONFLICT') {
+          throw err;
+        }
+        if (err instanceof PayoutProviderError && err.statusCode === 404) {
+          providerStatusChecked = true;
+          if (params.decision === 'CONFIRM_SUCCESSFUL') {
+            throw new PayoutProviderError({
+              message: `Refusing CONFIRM_SUCCESSFUL for "${refKey}": provider ${rail} returned 404 (not found)`,
+              rail,
+              code: 'IDEMPOTENCY_CONFLICT',
+              isAmbiguous: false,
+              retryable: false,
+            });
+          }
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    const nowMs = Date.now();
+    const resolvedAt = new Date(nowMs);
+    const audit: AmbiguousResolutionAudit = {
+      decision: params.decision,
+      resolvedBy,
+      reason,
+      resolvedAt: nowMs,
+      providerStatusChecked,
+      providerStatusObserved,
+    };
+
+    if (params.decision === 'RELEASE_FOR_RETRY') {
+      if (!this.#idempotencyStore.delete) {
+        throw new PayoutProviderError({
+          message: 'Configured idempotencyStore does not implement delete(), required for RELEASE_FOR_RETRY',
+          rail: rail || 'STRIPE_CONNECT',
+          code: 'VALIDATION_ERROR',
+          isAmbiguous: false,
+          retryable: false,
+        });
+      }
+      await this.#idempotencyStore.delete(refKey);
+      if (rail) {
+        this.emit({
+          type: 'ambiguous.resolved',
+          rail,
+          reference: refKey,
+          message: `RELEASE_FOR_RETRY by ${resolvedBy}: ${reason}`,
+        });
+      }
+      return {
+        reference: refKey,
+        rail,
+        previousState: 'AMBIGUOUS',
+        newState: 'RELEASED',
+        decision: params.decision,
+        resolvedBy,
+        reason,
+        resolvedAt,
+        providerStatusChecked,
+        providerStatusObserved,
+      };
+    }
+
+    const terminalStatus: PayoutStatus =
+      params.decision === 'CONFIRM_SUCCESSFUL' ? 'SUCCESSFUL' : 'FAILED';
+    const terminalResult: DisburseResult = {
+      success: terminalStatus === 'SUCCESSFUL',
+      transactionId: params.transactionId || existing.result?.transactionId || refKey,
+      reference: refKey,
+      status: terminalStatus,
+      rail: rail || existing.result?.rail || 'STRIPE_CONNECT',
+      amount: params.amount ?? existing.result?.amount ?? 0,
+      currency: (params.currency || existing.result?.currency || '').toUpperCase(),
+      error: terminalStatus === 'FAILED' ? reason : undefined,
+    };
+
+    await this.#idempotencyStore.set(
+      refKey,
+      {
+        fingerprint: existing.fingerprint,
+        state: 'COMPLETED',
+        rail: terminalResult.rail,
+        updatedAt: nowMs,
+        result: terminalResult,
+        resolution: audit,
+      },
+      this.#idempotencyTtlMs
+    );
+
+    this.emit({
+      type: 'ambiguous.resolved',
+      rail: terminalResult.rail,
+      reference: refKey,
+      message: `${params.decision} by ${resolvedBy}: ${reason}`,
+    });
+
+    return {
+      reference: refKey,
+      rail: terminalResult.rail,
+      previousState: 'AMBIGUOUS',
+      newState: 'COMPLETED',
+      decision: params.decision,
+      resolvedBy,
+      reason,
+      resolvedAt,
+      providerStatusChecked,
+      providerStatusObserved,
+      result: terminalResult,
+    };
+  }
+
+  /**
+   * Pure SLA checker returning AMBIGUOUS ledger records older than `maxAgeMs`, sorted oldest-first.
+   */
+  findStaleAmbiguous(
+    records: LocalLedgerRecord[],
+    maxAgeMs: number,
+    now?: Date
+  ): StaleAmbiguousPayout[] {
+    return findStaleAmbiguous(records, maxAgeMs, now);
   }
 }

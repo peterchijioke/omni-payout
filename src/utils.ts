@@ -12,6 +12,7 @@ import {
   ReconciliationReport,
   RetryConfig,
   SettlementRecord,
+  StaleAmbiguousPayout,
   WebhookStore,
 } from './types';
 
@@ -694,4 +695,33 @@ export function formatSettlementsCsv(records: SettlementRecord[]): string {
     ].join(',')
   );
   return [header, ...rows].join('\n');
+}
+
+/**
+ * Pure, stateless SLA checker that returns AMBIGUOUS payouts older than `maxAgeMs`,
+ * sorted oldest-first so on-call operators or cron jobs can escalate stuck payouts.
+ */
+export function findStaleAmbiguous(
+  records: LocalLedgerRecord[],
+  maxAgeMs: number,
+  now: Date = new Date()
+): StaleAmbiguousPayout[] {
+  if (!Number.isFinite(maxAgeMs) || maxAgeMs < 0) {
+    throw new Error('maxAgeMs must be a non-negative finite number');
+  }
+  const nowMs = now.getTime();
+  const stale: StaleAmbiguousPayout[] = [];
+
+  for (const record of records) {
+    if (record.status !== 'AMBIGUOUS' || !(record.updatedAt instanceof Date)) {
+      continue;
+    }
+    const ageMs = nowMs - record.updatedAt.getTime();
+    if (ageMs >= maxAgeMs) {
+      stale.push({ record, ageMs, slaMs: maxAgeMs });
+    }
+  }
+
+  stale.sort((a, b) => b.ageMs - a.ageMs);
+  return stale;
 }

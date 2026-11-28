@@ -823,11 +823,19 @@ describe('OmniPayoutEngine', () => {
       const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
       const pubPem = publicKey.export({ type: 'spki', format: 'pem' }) as string;
       const encryptedCred = encryptMpesaInitiatorPassword('SafaricomPass123!', pubPem);
-      const decrypted = crypto.privateDecrypt(
-        { key: privateKey, padding: crypto.constants.RSA_PKCS1_PADDING },
-        Buffer.from(encryptedCred, 'base64')
-      );
-      expect(decrypted.toString('utf8')).toBe('SafaricomPass123!');
+      const cipherBuf = Buffer.from(encryptedCred, 'base64');
+      expect(cipherBuf.length).toBe(256); // 2048-bit RSA block size
+      try {
+        const decrypted = crypto.privateDecrypt(
+          { key: privateKey, padding: crypto.constants.RSA_PKCS1_PADDING },
+          cipherBuf
+        );
+        expect(decrypted.toString('utf8')).toBe('SafaricomPass123!');
+      } catch (err: any) {
+        // Node 23+ removed RSA_PKCS1_PADDING from privateDecrypt (CVE-2023-46809); verify non-deterministic encryption
+        expect(String(err?.message)).toMatch(/RSA_PKCS1_PADDING/i);
+        expect(encryptMpesaInitiatorPassword('SafaricomPass123!', pubPem)).not.toBe(encryptedCred);
+      }
 
       // 3. Fuzzy / word-order & honorific account name matching
       const match = matchAccountNames('Mr. Peter Chukwu', 'CHUKWU CHIJIOKE PETER');
@@ -1274,6 +1282,124 @@ describe('OmniPayoutEngine', () => {
       );
       // Formula-injection neutralization: "=PAY-PS-AMT" is prefixed with single quote
       expect(csv).toContain("'=PAY-PS-AMT");
+    });
+
+    it('emits disburse.ambiguous alert, resolves AMBIGUOUS safely with operator audit & provider check, and flags stale AMBIGUOUS SLA breaches', async () => {
+      const store = new InMemoryIdempotencyStore();
+      const events: string[] = [];
+      const engine = new OmniPayoutEngine({
+        flutterwave: { secretKey: 'FLWSECK_TEST-xxx' },
+        paystack: { secretKey: 'sk_test_ps' },
+        idempotencyStore: store,
+        onTelemetry: (ev) => events.push(`${ev.type}:${ev.reference ?? ''}`),
+      });
+
+      // 1. Trigger an AMBIGUOUS timeout on Flutterwave
+      global.fetch = jest.fn().mockRejectedValueOnce(Object.assign(new Error('timeout'), { name: 'AbortError' }));
+
+      await expect(
+        engine.disburse({
+          amount: 10000,
+          currency: 'NGN',
+          reference: 'AMB-OPS-1',
+          rail: 'FLUTTERWAVE',
+          bankDetails: { bankCode: '058', accountNumber: '0123456789' },
+        })
+      ).rejects.toThrow(/ambiguous/i);
+
+      expect(events).toContain('disburse.ambiguous:AMB-OPS-1');
+      expect(store.get('AMB-OPS-1')?.state).toBe('AMBIGUOUS');
+
+      // 2. Manual CONFIRM_SUCCESSFUL transitions AMBIGUOUS -> COMPLETED with audit trail
+      const confirmed = await engine.resolveAmbiguous({
+        reference: 'AMB-OPS-1',
+        decision: 'CONFIRM_SUCCESSFUL',
+        resolvedBy: 'ops@acme.com',
+        reason: 'Verified settled in Flutterwave dashboard',
+        transactionId: 'flw_9991',
+        amount: 10000,
+        currency: 'NGN',
+      });
+      expect(confirmed.newState).toBe('COMPLETED');
+      expect(confirmed.result?.status).toBe('SUCCESSFUL');
+      expect(events).toContain('ambiguous.resolved:AMB-OPS-1');
+      expect(store.get('AMB-OPS-1')?.resolution?.resolvedBy).toBe('ops@acme.com');
+
+      // 3. Refuses to resolve an already-COMPLETED record
+      await expect(
+        engine.resolveAmbiguous({
+          reference: 'AMB-OPS-1',
+          decision: 'RELEASE_FOR_RETRY',
+          resolvedBy: 'ops@acme.com',
+          reason: 'Accidental duplicate click',
+        })
+      ).rejects.toThrow(/expected AMBIGUOUS/);
+
+      // 4. verifyWithProvider blocks RELEASE_FOR_RETRY if provider reports SUCCESSFUL, allows on 404
+      store.set('AMB-OPS-2', {
+        fingerprint: 'fp2',
+        state: 'AMBIGUOUS',
+        rail: 'PAYSTACK',
+        updatedAt: Date.now() - 30 * 60_000,
+      });
+
+      global.fetch = jest.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: true,
+          data: {
+            transfer_code: 'TRF_live',
+            reference: 'AMB-OPS-2',
+            status: 'success',
+            amount: 500000,
+            currency: 'NGN',
+          },
+        }),
+      });
+
+      await expect(
+        engine.resolveAmbiguous({
+          reference: 'AMB-OPS-2',
+          decision: 'RELEASE_FOR_RETRY',
+          resolvedBy: 'ops@acme.com',
+          reason: 'Attempting release',
+          verifyWithProvider: true,
+        })
+      ).rejects.toThrow(/Refusing RELEASE_FOR_RETRY/);
+
+      // Provider returns 404 -> safe to release for retry
+      global.fetch = jest.fn().mockResolvedValueOnce({
+        ok: false,
+        status: 404,
+        json: async () => ({ status: false, message: 'Transfer not found' }),
+      });
+
+      const released = await engine.resolveAmbiguous({
+        reference: 'AMB-OPS-2',
+        decision: 'RELEASE_FOR_RETRY',
+        resolvedBy: 'ops@acme.com',
+        reason: 'Confirmed 404 on Paystack',
+        verifyWithProvider: true,
+      });
+      expect(released.newState).toBe('RELEASED');
+      expect(released.providerStatusChecked).toBe(true);
+      expect(store.get('AMB-OPS-2')).toBeNull();
+
+      // 5. findStaleAmbiguous flags only AMBIGUOUS payouts breaching SLA, sorted oldest-first
+      const now = new Date('2026-11-28T12:00:00Z');
+      const stale = engine.findStaleAmbiguous(
+        [
+          { reference: 'FRESH-AMB', amount: 100, currency: 'USD', status: 'AMBIGUOUS', updatedAt: new Date('2026-11-28T11:55:00Z') },
+          { reference: 'STALE-20M', amount: 200, currency: 'USD', status: 'AMBIGUOUS', updatedAt: new Date('2026-11-28T11:40:00Z') },
+          { reference: 'STALE-60M', amount: 300, currency: 'USD', status: 'AMBIGUOUS', updatedAt: new Date('2026-11-28T11:00:00Z') },
+          { reference: 'DONE-OLD', amount: 400, currency: 'USD', status: 'SUCCESSFUL', updatedAt: new Date('2026-11-28T10:00:00Z') },
+        ],
+        15 * 60_000,
+        now
+      );
+      expect(stale.map((s) => s.record.reference)).toEqual(['STALE-60M', 'STALE-20M']);
+      expect(stale[0].ageMs).toBe(60 * 60_000);
     });
   });
 });

@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -648,4 +649,35 @@ func (s *InMemoryWebhookStore) MarkSeen(_ context.Context, eventKey string, ttl 
 	}
 	s.seen[eventKey] = exp
 	return nil
+}
+
+// FindStaleAmbiguous is a pure, stateless SLA checker that returns AMBIGUOUS payouts older than maxAge,
+// sorted oldest-first so on-call operators or scheduled jobs can escalate stuck payouts.
+func FindStaleAmbiguous(records []LocalLedgerRecord, maxAge time.Duration, now time.Time) []StaleAmbiguousPayout {
+	if maxAge < 0 {
+		maxAge = 0
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	stale := make([]StaleAmbiguousPayout, 0)
+	for _, rec := range records {
+		if rec.Status != string(IdempotencyAmbiguous) || rec.UpdatedAt == nil || rec.UpdatedAt.IsZero() {
+			continue
+		}
+		age := now.Sub(*rec.UpdatedAt)
+		if age >= maxAge {
+			stale = append(stale, StaleAmbiguousPayout{
+				Record: rec,
+				Age:    age,
+				SLA:    maxAge,
+			})
+		}
+	}
+
+	sort.Slice(stale, func(i, j int) bool {
+		return stale[i].Age > stale[j].Age
+	})
+	return stale
 }

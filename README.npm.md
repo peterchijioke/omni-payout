@@ -400,6 +400,40 @@ const csv = payoutEngine.formatSettlementsCsv(providerRecords);
 
 ---
 
+### 12. AMBIGUOUS Alerting, SLA Escalation & Safe Manual Resolution
+
+When a payout times out in an unconfirmed state, `omni-payout` halts automatic failover, persists `AMBIGUOUS` in `IdempotencyStore`, and emits a dedicated **`disburse.ambiguous`** telemetry event so you can alert PagerDuty/Slack directly.
+
+Use `findStaleAmbiguous()` to escalate payouts stuck past your SLA, and `resolveAmbiguous()` for an audited manual resolution path (with optional live provider re-verification so an operator cannot accidentally unlock a payout that already went through):
+
+```typescript
+// 1. Wire a direct alert on disburse.ambiguous
+const payoutEngine = new OmniPayoutEngine({
+  paystack: { secretKey: process.env.PAYSTACK_SECRET_KEY! },
+  idempotencyStore: redisStore,
+  onTelemetry: (ev) => {
+    if (ev.type === 'disburse.ambiguous') {
+      alertOnCall(`AMBIGUOUS payout ${ev.reference} on ${ev.rail}: ${ev.message}`);
+    }
+  },
+});
+
+// 2. Escalate AMBIGUOUS payouts older than your 15-minute SLA (sorted oldest-first)
+const stale = payoutEngine.findStaleAmbiguous(localLedgerRows, 15 * 60_000);
+
+// 3. Safe, audited manual resolution (refuses to mutate non-AMBIGUOUS records;
+//    verifyWithProvider: true blocks RELEASE_FOR_RETRY if provider reports SUCCESSFUL/PENDING)
+await payoutEngine.resolveAmbiguous({
+  reference: 'PAY-NG-002',
+  decision: 'RELEASE_FOR_RETRY', // or 'CONFIRM_SUCCESSFUL' | 'CONFIRM_FAILED'
+  resolvedBy: 'ops@acme.com',
+  reason: 'Confirmed transfer never created in Paystack dashboard',
+  verifyWithProvider: true,
+});
+```
+
+---
+
 ## License
 
 MIT © [Peter Chukwu](https://github.com/peterchijioke)

@@ -28,6 +28,12 @@ import (
 
 type roundTripFunc func(req *http.Request) *http.Response
 
+type roundTripErrFunc func(req *http.Request) (*http.Response, error)
+
+func (f roundTripErrFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req), nil
 }
@@ -990,5 +996,138 @@ func TestExportSettlementsReconcileBatchAndCSV(t *testing.T) {
 	csvOut := engine.FormatSettlementsCSV(exported)
 	if !strings.HasPrefix(csvOut, "rail,transactionId,reference,status,providerStatus,amount,currency,fee,createdAt\n") || !strings.Contains(csvOut, "'=PAY-PS-AMT") {
 		t.Fatalf("unexpected CSV export output: %s", csvOut)
+	}
+}
+
+func TestAmbiguousAlertsSafeManualResolutionAndStaleSLA(t *testing.T) {
+	store := NewInMemoryIdempotencyStore(100)
+	var events []string
+	engine := NewEngine(Config{
+		FlutterwaveSecretKey: "FLWSECK_TEST-xxx",
+		PaystackSecretKey:    "sk_test_ps",
+		IdempotencyStore:     store,
+		OnTelemetry: func(ev TelemetryEvent) {
+			events = append(events, ev.Type+":"+ev.Reference)
+		},
+	})
+
+	// 1. Trigger AMBIGUOUS timeout on Flutterwave
+	engine.httpClient = &http.Client{
+		Transport: roundTripErrFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, context.DeadlineExceeded
+		}),
+	}
+	_, err := engine.Disburse(DisburseParams{
+		Amount:      10000,
+		Currency:    "NGN",
+		Reference:   "AMB-GO-1",
+		Rail:        RailFlutterwave,
+		BankDetails: &BankAccountDetails{BankCode: "058", AccountNumber: "0123456789"},
+	})
+	var ambErr *AmbiguousPayoutError
+	if !errors.As(err, &ambErr) {
+		t.Fatalf("expected AmbiguousPayoutError, got %v", err)
+	}
+	foundAlert := false
+	for _, e := range events {
+		if e == "disburse.ambiguous:AMB-GO-1" {
+			foundAlert = true
+		}
+	}
+	if !foundAlert {
+		t.Fatalf("expected disburse.ambiguous telemetry alert, got %v", events)
+	}
+
+	// 2. Manual CONFIRM_SUCCESSFUL transitions AMBIGUOUS -> COMPLETED with audit trail
+	confirmed, err := engine.ResolveAmbiguous(ResolveAmbiguousParams{
+		Reference:     "AMB-GO-1",
+		Decision:      ResolutionConfirmSuccessful,
+		ResolvedBy:    "ops@acme.com",
+		Reason:        "Verified settled in Flutterwave dashboard",
+		TransactionID: "flw_9991",
+		Amount:        10000,
+		Currency:      "NGN",
+	})
+	if err != nil || confirmed.NewState != "COMPLETED" || confirmed.Result == nil || confirmed.Result.Status != string(StatusSuccessful) {
+		t.Fatalf("expected COMPLETED SUCCESSFUL resolution, got res=%+v err=%v", confirmed, err)
+	}
+
+	// 3. Refuses to resolve an already-COMPLETED record
+	if _, err := engine.ResolveAmbiguous(ResolveAmbiguousParams{
+		Reference:  "AMB-GO-1",
+		Decision:   ResolutionReleaseForRetry,
+		ResolvedBy: "ops@acme.com",
+		Reason:     "Accidental duplicate click",
+	}); err == nil {
+		t.Fatalf("expected error when resolving already-COMPLETED record")
+	}
+
+	// 4. VerifyWithProvider blocks RELEASE_FOR_RETRY when provider reports SUCCESSFUL, allows on 404
+	_ = store.Set(context.Background(), "AMB-GO-2", IdempotencyRecord{
+		Fingerprint: "fp2",
+		State:       IdempotencyAmbiguous,
+		Rail:        RailPaystack,
+		UpdatedAt:   time.Now().UTC().Add(-30 * time.Minute),
+	}, time.Hour)
+
+	engine.httpClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) *http.Response {
+			return &http.Response{
+				StatusCode: 200,
+				Body:       io.NopCloser(bytes.NewBufferString(`{"status":true,"data":{"transfer_code":"TRF_live","reference":"AMB-GO-2","status":"success","amount":500000,"currency":"NGN"}}`)),
+				Header:     make(http.Header),
+			}
+		}),
+	}
+	if _, err := engine.ResolveAmbiguous(ResolveAmbiguousParams{
+		Reference:          "AMB-GO-2",
+		Decision:           ResolutionReleaseForRetry,
+		ResolvedBy:         "ops@acme.com",
+		Reason:             "Attempting release",
+		VerifyWithProvider: true,
+	}); err == nil {
+		t.Fatalf("expected VerifyWithProvider to block RELEASE_FOR_RETRY when provider reports SUCCESSFUL")
+	}
+
+	engine.httpClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) *http.Response {
+			return &http.Response{
+				StatusCode: 404,
+				Body:       io.NopCloser(bytes.NewBufferString(`{"status":false,"message":"Transfer not found"}`)),
+				Header:     make(http.Header),
+			}
+		}),
+	}
+	released, err := engine.ResolveAmbiguous(ResolveAmbiguousParams{
+		Reference:          "AMB-GO-2",
+		Decision:           ResolutionReleaseForRetry,
+		ResolvedBy:         "ops@acme.com",
+		Reason:             "Confirmed 404 on Paystack",
+		VerifyWithProvider: true,
+	})
+	if err != nil || released.NewState != "RELEASED" || !released.ProviderStatusChecked {
+		t.Fatalf("expected RELEASED after 404 verification, got res=%+v err=%v", released, err)
+	}
+	rec, _ := store.Get(context.Background(), "AMB-GO-2")
+	if rec != nil {
+		t.Fatalf("expected idempotency lock to be deleted after RELEASE_FOR_RETRY")
+	}
+
+	// 5. FindStaleAmbiguous flags only AMBIGUOUS payouts breaching SLA, sorted oldest-first
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	tFresh := now.Add(-5 * time.Minute)
+	t20 := now.Add(-20 * time.Minute)
+	t60 := now.Add(-60 * time.Minute)
+	tOld := now.Add(-120 * time.Minute)
+
+	stale := engine.FindStaleAmbiguous([]LocalLedgerRecord{
+		{Reference: "FRESH-AMB", Amount: 100, Currency: "USD", Status: string(IdempotencyAmbiguous), UpdatedAt: &tFresh},
+		{Reference: "STALE-20M", Amount: 200, Currency: "USD", Status: string(IdempotencyAmbiguous), UpdatedAt: &t20},
+		{Reference: "STALE-60M", Amount: 300, Currency: "USD", Status: string(IdempotencyAmbiguous), UpdatedAt: &t60},
+		{Reference: "DONE-OLD", Amount: 400, Currency: "USD", Status: string(StatusSuccessful), UpdatedAt: &tOld},
+	}, 15*time.Minute, now)
+
+	if len(stale) != 2 || stale[0].Record.Reference != "STALE-60M" || stale[1].Record.Reference != "STALE-20M" {
+		t.Fatalf("unexpected stale ambiguous results: %+v", stale)
 	}
 }

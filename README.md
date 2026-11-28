@@ -419,6 +419,70 @@ fmt.Println(csvData)
 
 ---
 
+## AMBIGUOUS Alerting, SLA Escalation & Safe Manual Resolution
+
+When a payout times out in an unconfirmed state, `omni-payout` halts automatic failover, persists `AMBIGUOUS` in `IdempotencyStore`, and emits a dedicated **`disburse.ambiguous`** telemetry event so you can alert PagerDuty/Slack directly.
+
+Use `findStaleAmbiguous()` / `FindStaleAmbiguous()` to escalate payouts stuck past your SLA, and `resolveAmbiguous()` / `ResolveAmbiguous()` for an audited manual resolution path (with optional live provider re-verification so an operator cannot accidentally release a payout that already settled):
+
+### TypeScript
+
+```typescript
+// 1. Page on-call immediately when any payout enters AMBIGUOUS
+const engine = new OmniPayoutEngine({
+  paystack: { secretKey: process.env.PAYSTACK_SECRET_KEY! },
+  idempotencyStore: redisStore,
+  onTelemetry: (ev) => {
+    if (ev.type === 'disburse.ambiguous') {
+      alertOnCall(`AMBIGUOUS payout ${ev.reference} on ${ev.rail}: ${ev.message}`);
+    }
+  },
+});
+
+// 2. Escalate AMBIGUOUS payouts older than your 15-minute SLA
+const stale = engine.findStaleAmbiguous(localLedgerRows, 15 * 60_000);
+// Sorted oldest-first: [{ record, ageMs, slaMs }, ...]
+
+// 3. Safe, audited manual resolution (refuses to touch non-AMBIGUOUS records;
+//    verifyWithProvider: true blocks RELEASE_FOR_RETRY if provider reports SUCCESSFUL/PENDING)
+await engine.resolveAmbiguous({
+  reference: 'PAY-NG-002',
+  decision: 'RELEASE_FOR_RETRY', // or 'CONFIRM_SUCCESSFUL' | 'CONFIRM_FAILED'
+  resolvedBy: 'ops@acme.com',
+  reason: 'Confirmed transfer never created in Paystack dashboard',
+  verifyWithProvider: true,
+});
+```
+
+### Go (Golang)
+
+```go
+// 1. Alert on-call immediately via OnTelemetry
+engine := omnipayout.NewEngine(omnipayout.Config{
+	PaystackSecretKey: os.Getenv("PAYSTACK_SECRET_KEY"),
+	IdempotencyStore:  redisStore,
+	OnTelemetry: func(ev omnipayout.TelemetryEvent) {
+		if ev.Type == "disburse.ambiguous" {
+			log.Printf("ALERT: AMBIGUOUS payout %s on %s: %s", ev.Reference, ev.Rail, ev.Message)
+		}
+	},
+})
+
+// 2. Escalate AMBIGUOUS payouts breaching a 15-minute SLA (sorted oldest-first)
+stale := engine.FindStaleAmbiguous(localLedgerRows, 15*time.Minute, time.Now().UTC())
+
+// 3. Safe, audited manual resolution (blocks unsafe release if provider shows SUCCESSFUL/PENDING)
+res, err := engine.ResolveAmbiguous(omnipayout.ResolveAmbiguousParams{
+	Reference:          "PAY-NG-002",
+	Decision:           omnipayout.ResolutionReleaseForRetry, // or ResolutionConfirmSuccessful / ResolutionConfirmFailed
+	ResolvedBy:         "ops@acme.com",
+	Reason:             "Confirmed transfer never created in Paystack dashboard",
+	VerifyWithProvider: true,
+})
+```
+
+---
+
 ## License
 
 MIT © [Peter Chukwu](https://github.com/peterchijioke)

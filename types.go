@@ -206,6 +206,25 @@ type RoutingRule struct {
 	Fees       map[PayoutRail]ProviderFeeRule
 }
 
+// AmbiguousResolutionDecision specifies how an operator resolves an AMBIGUOUS payout.
+type AmbiguousResolutionDecision string
+
+const (
+	ResolutionConfirmSuccessful AmbiguousResolutionDecision = "CONFIRM_SUCCESSFUL"
+	ResolutionConfirmFailed     AmbiguousResolutionDecision = "CONFIRM_FAILED"
+	ResolutionReleaseForRetry   AmbiguousResolutionDecision = "RELEASE_FOR_RETRY"
+)
+
+// AmbiguousResolutionAudit records who resolved an AMBIGUOUS payout and why.
+type AmbiguousResolutionAudit struct {
+	Decision               AmbiguousResolutionDecision `json:"decision"`
+	ResolvedBy             string                      `json:"resolvedBy"`
+	Reason                 string                      `json:"reason"`
+	ResolvedAt             time.Time                   `json:"resolvedAt"`
+	ProviderStatusChecked  bool                        `json:"providerStatusChecked,omitempty"`
+	ProviderStatusObserved string                      `json:"providerStatusObserved,omitempty"`
+}
+
 // IdempotencyRecord holds the parameter fingerprint, lifecycle state, and optional result.
 type IdempotencyRecord struct {
 	Fingerprint string
@@ -213,6 +232,42 @@ type IdempotencyRecord struct {
 	Rail        PayoutRail
 	UpdatedAt   time.Time
 	Result      *DisburseResult
+	Resolution  *AmbiguousResolutionAudit
+}
+
+// ResolveAmbiguousParams configures a safe manual resolution of an AMBIGUOUS payout in IdempotencyStore.
+type ResolveAmbiguousParams struct {
+	Reference          string                      `json:"reference"`
+	Decision           AmbiguousResolutionDecision `json:"decision"`
+	ResolvedBy         string                      `json:"resolvedBy"`
+	Reason             string                      `json:"reason"`
+	Rail               PayoutRail                  `json:"rail,omitempty"`
+	TransactionID      string                      `json:"transactionId,omitempty"`
+	Amount             float64                     `json:"amount,omitempty"`
+	Currency           string                      `json:"currency,omitempty"`
+	VerifyWithProvider bool                        `json:"verifyWithProvider,omitempty"`
+}
+
+// ResolveAmbiguousResult returns the audited transition outcome of ResolveAmbiguous.
+type ResolveAmbiguousResult struct {
+	Reference              string                      `json:"reference"`
+	Rail                   PayoutRail                  `json:"rail,omitempty"`
+	PreviousState          IdempotencyState            `json:"previousState"`
+	NewState               string                      `json:"newState"` // "COMPLETED" or "RELEASED"
+	Decision               AmbiguousResolutionDecision `json:"decision"`
+	ResolvedBy             string                      `json:"resolvedBy"`
+	Reason                 string                      `json:"reason"`
+	ResolvedAt             time.Time                   `json:"resolvedAt"`
+	ProviderStatusChecked  bool                        `json:"providerStatusChecked"`
+	ProviderStatusObserved string                      `json:"providerStatusObserved,omitempty"`
+	Result                 *DisburseResult             `json:"result,omitempty"`
+}
+
+// StaleAmbiguousPayout identifies an AMBIGUOUS payout that has breached its resolution SLA.
+type StaleAmbiguousPayout struct {
+	Record LocalLedgerRecord `json:"record"`
+	Age    time.Duration     `json:"age"`
+	SLA    time.Duration     `json:"sla"`
 }
 
 // IdempotencyStore is a storage-agnostic persistence interface (Redis/Postgres/DynamoDB).
@@ -321,6 +376,7 @@ type LocalLedgerRecord struct {
 	Currency      string     `json:"currency"`
 	Status        string     `json:"status"` // "PENDING", "SUCCESSFUL", "FAILED", or "AMBIGUOUS"
 	TransactionID string     `json:"transactionId,omitempty"`
+	UpdatedAt     *time.Time `json:"updatedAt,omitempty"`
 }
 
 // ReconciliationMatch pairs a matching local record and provider settlement record.

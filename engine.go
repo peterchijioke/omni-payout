@@ -505,16 +505,36 @@ func (e *Engine) DisburseContext(ctx context.Context, params DisburseParams) (*D
 							UpdatedAt:   time.Now().UTC(),
 							Result:      reconciled,
 						}, ttl)
+						e.emit(TelemetryEvent{
+							Type:      "ambiguous.resolved",
+							Rail:      origRail,
+							Reference: refKey,
+							Message:   fmt.Sprintf("Auto-resolved AMBIGUOUS payout via provider status lookup: %s", reconciled.Status),
+						})
 						call.res = reconciled
 						return reconciled, nil
 					}
 					var lookupErr *ProviderError
 					if sErr != nil && !(errors.As(sErr, &lookupErr) && lookupErr.StatusCode == http.StatusNotFound) {
+						e.emit(TelemetryEvent{
+							Type:      "disburse.ambiguous",
+							Rail:      origRail,
+							Reference: refKey,
+							ErrorCode: ErrAmbiguousTimeout,
+							Message:   "Prior instance left payout in AMBIGUOUS state; manual resolution or reconciliation required",
+						})
 						ambErr := &AmbiguousPayoutError{Rail: origRail, Reference: refKey, Code: ErrAmbiguousTimeout, Cause: "prior instance left payout in AMBIGUOUS state"}
 						call.err = ambErr
 						return nil, ambErr
 					}
 				} else {
+					e.emit(TelemetryEvent{
+						Type:      "disburse.ambiguous",
+						Rail:      origRail,
+						Reference: refKey,
+						ErrorCode: ErrAmbiguousTimeout,
+						Message:   "Prior instance left payout in AMBIGUOUS state; manual resolution or reconciliation required",
+					})
 					ambErr := &AmbiguousPayoutError{Rail: origRail, Reference: refKey, Code: ErrAmbiguousTimeout, Cause: "prior instance left payout in AMBIGUOUS state"}
 					call.err = ambErr
 					return nil, ambErr
@@ -679,6 +699,14 @@ func (e *Engine) executeDisbursePipeline(ctx context.Context, params DisbursePar
 						UpdatedAt:   time.Now().UTC(),
 					}, idempTTL)
 				}
+				e.emit(TelemetryEvent{
+					Type:      "disburse.ambiguous",
+					Rail:      rail,
+					Reference: refKey,
+					LatencyMs: latency.Milliseconds(),
+					ErrorCode: ErrAmbiguousTimeout,
+					Message:   err.Error(),
+				})
 				return nil, &AmbiguousPayoutError{
 					Rail:      rail,
 					Reference: params.Reference,
@@ -2289,4 +2317,224 @@ func (e *Engine) verifyPaystackWebhook(rawBody []byte, signature string) (*Webho
 		Fee:            fromMinorUnits(payload.Data.Fee, cur),
 		Error:          errMsg,
 	}, nil
+}
+
+// ResolveAmbiguous safely resolves an AMBIGUOUS payout record in IdempotencyStore using context.Background().
+func (e *Engine) ResolveAmbiguous(params ResolveAmbiguousParams) (*ResolveAmbiguousResult, error) {
+	return e.ResolveAmbiguousContext(context.Background(), params)
+}
+
+// ResolveAmbiguousContext provides a safe, audited manual resolution path for payouts stuck in AMBIGUOUS state.
+// Requires operator attribution (ResolvedBy + Reason), refuses to mutate non-AMBIGUOUS records,
+// and optionally re-checks the provider API before applying the decision.
+func (e *Engine) ResolveAmbiguousContext(ctx context.Context, params ResolveAmbiguousParams) (*ResolveAmbiguousResult, error) {
+	if e.config.IdempotencyStore == nil {
+		return nil, &ProviderError{
+			Rail:    params.Rail,
+			Code:    ErrValidation,
+			Message: "ResolveAmbiguous requires an IdempotencyStore to be configured",
+		}
+	}
+
+	refKey := strings.TrimSpace(params.Reference)
+	resolvedBy := strings.TrimSpace(params.ResolvedBy)
+	reason := strings.TrimSpace(params.Reason)
+	validDecision := params.Decision == ResolutionConfirmSuccessful ||
+		params.Decision == ResolutionConfirmFailed ||
+		params.Decision == ResolutionReleaseForRetry
+
+	if refKey == "" || resolvedBy == "" || reason == "" || !validDecision {
+		return nil, &ProviderError{
+			Rail:    params.Rail,
+			Code:    ErrValidation,
+			Message: "Reference, ResolvedBy, Reason, and a valid Decision (CONFIRM_SUCCESSFUL | CONFIRM_FAILED | RELEASE_FOR_RETRY) are required",
+		}
+	}
+
+	existing, err := e.config.IdempotencyStore.Get(ctx, refKey)
+	if err != nil {
+		return nil, err
+	}
+
+	rail := params.Rail
+	if rail == "" && existing != nil {
+		rail = existing.Rail
+	}
+
+	if existing == nil {
+		return nil, &ProviderError{
+			Rail:    rail,
+			Code:    ErrValidation,
+			Message: fmt.Sprintf("no idempotency record found for reference %q", refKey),
+		}
+	}
+
+	if existing.State != IdempotencyAmbiguous {
+		return nil, &ProviderError{
+			Rail:    rail,
+			Code:    ErrIdempotencyConflict,
+			Message: fmt.Sprintf("cannot resolve reference %q: current state is %s, expected AMBIGUOUS", refKey, existing.State),
+		}
+	}
+
+	providerStatusChecked := false
+	providerStatusObserved := ""
+
+	if params.VerifyWithProvider && rail != "" {
+		txID := params.TransactionID
+		if txID == "" {
+			txID = refKey
+		}
+		live, sErr := e.GetPayoutStatusContext(ctx, PayoutStatusParams{
+			TransactionID: txID,
+			Reference:     refKey,
+			Rail:          rail,
+		})
+		if sErr == nil {
+			providerStatusChecked = true
+			providerStatusObserved = live.Status
+			if (params.Decision == ResolutionReleaseForRetry || params.Decision == ResolutionConfirmFailed) &&
+				(live.Status == string(StatusSuccessful) || live.Status == string(StatusPending)) {
+				return nil, &ProviderError{
+					Rail:    rail,
+					Code:    ErrIdempotencyConflict,
+					Message: fmt.Sprintf("refusing %s for %q: provider %s reports payout is %s", params.Decision, refKey, rail, live.Status),
+				}
+			}
+			if params.Decision == ResolutionConfirmSuccessful && live.Status == string(StatusFailed) {
+				return nil, &ProviderError{
+					Rail:    rail,
+					Code:    ErrIdempotencyConflict,
+					Message: fmt.Sprintf("refusing CONFIRM_SUCCESSFUL for %q: provider %s reports payout FAILED", refKey, rail),
+				}
+			}
+		} else {
+			var lookupErr *ProviderError
+			if errors.As(sErr, &lookupErr) && lookupErr.StatusCode == http.StatusNotFound {
+				providerStatusChecked = true
+				if params.Decision == ResolutionConfirmSuccessful {
+					return nil, &ProviderError{
+						Rail:    rail,
+						Code:    ErrIdempotencyConflict,
+						Message: fmt.Sprintf("refusing CONFIRM_SUCCESSFUL for %q: provider %s returned 404 (not found)", refKey, rail),
+					}
+				}
+			} else {
+				return nil, sErr
+			}
+		}
+	}
+
+	now := time.Now().UTC()
+	audit := &AmbiguousResolutionAudit{
+		Decision:               params.Decision,
+		ResolvedBy:             resolvedBy,
+		Reason:                 reason,
+		ResolvedAt:             now,
+		ProviderStatusChecked:  providerStatusChecked,
+		ProviderStatusObserved: providerStatusObserved,
+	}
+
+	if params.Decision == ResolutionReleaseForRetry {
+		if err := e.config.IdempotencyStore.Delete(ctx, refKey); err != nil {
+			return nil, err
+		}
+		if rail != "" {
+			e.emit(TelemetryEvent{
+				Type:      "ambiguous.resolved",
+				Rail:      rail,
+				Reference: refKey,
+				Message:   fmt.Sprintf("RELEASE_FOR_RETRY by %s: %s", resolvedBy, reason),
+			})
+		}
+		return &ResolveAmbiguousResult{
+			Reference:              refKey,
+			Rail:                   rail,
+			PreviousState:          IdempotencyAmbiguous,
+			NewState:               "RELEASED",
+			Decision:               params.Decision,
+			ResolvedBy:             resolvedBy,
+			Reason:                 reason,
+			ResolvedAt:             now,
+			ProviderStatusChecked:  providerStatusChecked,
+			ProviderStatusObserved: providerStatusObserved,
+		}, nil
+	}
+
+	terminalStatus := string(StatusSuccessful)
+	errMsg := ""
+	if params.Decision == ResolutionConfirmFailed {
+		terminalStatus = string(StatusFailed)
+		errMsg = reason
+	}
+
+	txID := params.TransactionID
+	if txID == "" && existing.Result != nil && existing.Result.TransactionID != "" {
+		txID = existing.Result.TransactionID
+	}
+	if txID == "" {
+		txID = refKey
+	}
+
+	amount := params.Amount
+	if amount == 0 && existing.Result != nil {
+		amount = existing.Result.Amount
+	}
+	cur := strings.ToUpper(strings.TrimSpace(params.Currency))
+	if cur == "" && existing.Result != nil {
+		cur = existing.Result.Currency
+	}
+
+	terminalResult := &DisburseResult{
+		Success:       terminalStatus == string(StatusSuccessful),
+		TransactionID: txID,
+		Reference:     refKey,
+		Status:        terminalStatus,
+		Rail:          rail,
+		Amount:        amount,
+		Currency:      cur,
+		Error:         errMsg,
+	}
+
+	idempTTL := e.config.IdempotencyTTL
+	if idempTTL <= 0 {
+		idempTTL = 24 * time.Hour
+	}
+
+	if err := e.config.IdempotencyStore.Set(ctx, refKey, IdempotencyRecord{
+		Fingerprint: existing.Fingerprint,
+		State:       IdempotencyCompleted,
+		Rail:        rail,
+		UpdatedAt:   now,
+		Result:      terminalResult,
+		Resolution:  audit,
+	}, idempTTL); err != nil {
+		return nil, err
+	}
+
+	e.emit(TelemetryEvent{
+		Type:      "ambiguous.resolved",
+		Rail:      rail,
+		Reference: refKey,
+		Message:   fmt.Sprintf("%s by %s: %s", params.Decision, resolvedBy, reason),
+	})
+
+	return &ResolveAmbiguousResult{
+		Reference:              refKey,
+		Rail:                   rail,
+		PreviousState:          IdempotencyAmbiguous,
+		NewState:               "COMPLETED",
+		Decision:               params.Decision,
+		ResolvedBy:             resolvedBy,
+		Reason:                 reason,
+		ResolvedAt:             now,
+		ProviderStatusChecked:  providerStatusChecked,
+		ProviderStatusObserved: providerStatusObserved,
+		Result:                 terminalResult,
+	}, nil
+}
+
+// FindStaleAmbiguous is a pure SLA checker returning AMBIGUOUS ledger records older than maxAge, sorted oldest-first.
+func (e *Engine) FindStaleAmbiguous(records []LocalLedgerRecord, maxAge time.Duration, now time.Time) []StaleAmbiguousPayout {
+	return FindStaleAmbiguous(records, maxAge, now)
 }
