@@ -128,12 +128,61 @@ interface WebhookDeduplicationConfig {
     rejectDuplicates?: boolean;
 }
 type IdempotencyState = 'IN_PROGRESS' | 'COMPLETED' | 'AMBIGUOUS';
+type AmbiguousResolutionDecision = 'CONFIRM_SUCCESSFUL' | 'CONFIRM_FAILED' | 'RELEASE_FOR_RETRY';
+interface AmbiguousResolutionAudit {
+    decision: AmbiguousResolutionDecision;
+    resolvedBy: string;
+    reason: string;
+    resolvedAt: number;
+    providerStatusChecked?: boolean;
+    providerStatusObserved?: PayoutStatus;
+}
 interface IdempotencyRecord {
     fingerprint: string;
     state?: IdempotencyState;
     rail?: PayoutRail;
     updatedAt?: number;
     result?: DisburseResult;
+    resolution?: AmbiguousResolutionAudit;
+}
+interface ResolveAmbiguousParams {
+    reference: string;
+    decision: AmbiguousResolutionDecision;
+    /** Operator identifier (email, user ID, or service name) recorded for auditability. */
+    resolvedBy: string;
+    /** Human-readable explanation of how the outcome was verified. */
+    reason: string;
+    /** Optional rail override if not present on the stored IdempotencyRecord. */
+    rail?: PayoutRail;
+    /** Optional provider transaction ID to attach to the resolved result. */
+    transactionId?: string;
+    /** Optional amount to attach when confirming a terminal result. */
+    amount?: number;
+    /** Optional currency to attach when confirming a terminal result. */
+    currency?: string;
+    /**
+     * When true, queries the provider's status API before applying the resolution and refuses
+     * conflicting decisions (e.g. blocks RELEASE_FOR_RETRY if the provider already shows SUCCESSFUL/PENDING).
+     */
+    verifyWithProvider?: boolean;
+}
+interface ResolveAmbiguousResult {
+    reference: string;
+    rail?: PayoutRail;
+    previousState: 'AMBIGUOUS';
+    newState: 'COMPLETED' | 'RELEASED';
+    decision: AmbiguousResolutionDecision;
+    resolvedBy: string;
+    reason: string;
+    resolvedAt: Date;
+    providerStatusChecked: boolean;
+    providerStatusObserved?: PayoutStatus;
+    result?: DisburseResult;
+}
+interface StaleAmbiguousPayout {
+    record: LocalLedgerRecord;
+    ageMs: number;
+    slaMs: number;
 }
 /**
  * Storage-agnostic idempotency adapter (plug in Redis, Postgres, DynamoDB, or InMemoryIdempotencyStore).
@@ -155,7 +204,7 @@ interface WebhookStore {
  * Monitoring-agnostic telemetry event emitted to plug into OpenTelemetry, Prometheus, Datadog, or logs.
  */
 interface PayoutTelemetryEvent {
-    type: 'disburse.success' | 'disburse.failed' | 'disburse.failover' | 'disburse.retry' | 'circuit.state_change' | 'webhook.verified' | 'webhook.duplicate';
+    type: 'disburse.success' | 'disburse.failed' | 'disburse.ambiguous' | 'ambiguous.resolved' | 'disburse.failover' | 'disburse.retry' | 'circuit.state_change' | 'webhook.verified' | 'webhook.duplicate';
     rail: PayoutRail;
     reference?: string;
     latencyMs?: number;
@@ -226,6 +275,8 @@ interface LocalLedgerRecord {
     currency: string;
     status: PayoutStatus | 'AMBIGUOUS';
     transactionId?: string;
+    /** Timestamp when the payout entered its current state (used by `findStaleAmbiguous`). */
+    updatedAt?: Date;
 }
 interface ReconciliationMatch {
     local: LocalLedgerRecord;
@@ -412,6 +463,11 @@ declare function reconcileBatch(localRecords: LocalLedgerRecord[], providerRecor
  * with automatic spreadsheet formula-injection neutralization.
  */
 declare function formatSettlementsCsv(records: SettlementRecord[]): string;
+/**
+ * Pure, stateless SLA checker that returns AMBIGUOUS payouts older than `maxAgeMs`,
+ * sorted oldest-first so on-call operators or cron jobs can escalate stuck payouts.
+ */
+declare function findStaleAmbiguous(records: LocalLedgerRecord[], maxAgeMs: number, now?: Date): StaleAmbiguousPayout[];
 
 declare class RailHealthTracker {
     private readonly failureThreshold;
@@ -592,6 +648,16 @@ declare class OmniPayoutEngine {
      * Exports normalized SettlementRecords as a formula-injection-safe RFC 4180 CSV for accounting.
      */
     formatSettlementsCsv(records: SettlementRecord[]): string;
+    /**
+     * Safe manual resolution path for a payout stuck in `AMBIGUOUS` state in `IdempotencyStore`.
+     * Requires operator attribution (`resolvedBy` + `reason`), refuses to touch non-`AMBIGUOUS` records,
+     * and can optionally re-verify status against the provider API before applying the decision.
+     */
+    resolveAmbiguous(params: ResolveAmbiguousParams): Promise<ResolveAmbiguousResult>;
+    /**
+     * Pure SLA checker returning AMBIGUOUS ledger records older than `maxAgeMs`, sorted oldest-first.
+     */
+    findStaleAmbiguous(records: LocalLedgerRecord[], maxAgeMs: number, now?: Date): StaleAmbiguousPayout[];
 }
 
-export { type BankAccountDetails, type BankResolutionResult, CURRENCY_COUNTRIES, type CircuitState, type DisburseParams, type DisburseResult, FlutterwaveAdapter, type HealthConfig, type IdempotencyRecord, type IdempotencyState, type IdempotencyStore, InMemoryIdempotencyStore, InMemoryWebhookStore, type LocalLedgerRecord, type MobileMoneyDetails, MpesaDarajaAdapter, type MpesaDarajaConfig, type NameMatchResult, type OmniPayoutConfig, OmniPayoutEngine, type OnboardingLinkParams, type OnboardingLinkResult, PawaPayAdapter, PayoutAmbiguousError, type PayoutErrorCode, PayoutProviderError, type PayoutRail, type PayoutSpeed, type PayoutStatus, type PayoutStatusParams, type PayoutTelemetryEvent, PaystackAdapter, type ProviderFeeRule, type RailBalance, type RailHealth, RailHealthTracker, type RailLimit, type ReconcileOptions, type ReconciliationMatch, type ReconciliationMismatch, type ReconciliationReport, type ReconciliationSummary, type RetryConfig, type RoutingRule, type RoutingStrategy, type SettlementExportParams, type SettlementRecord, StripeConnectAdapter, type WebhookDeduplicationConfig, type WebhookEvent, type WebhookStore, YellowCardAdapter, canTransitionStatus, classifyProviderError, constantTimeHexEqual, constantTimeStringEqual, currencyExponent, encryptMpesaInitiatorPassword, fetchWithTimeout, formatSettlementsCsv, fromMinorUnits, isHttpStatusAmbiguous, matchAccountNames, normalizeMsisdn, reconcileBatch, resolveProviderCode, sanitizeBaseUrl, sleepMs, toDeterministicUuid, toMinorUnits, validateDisburseInputs, validateSafeIdentifier, withRetry };
+export { type AmbiguousResolutionAudit, type AmbiguousResolutionDecision, type BankAccountDetails, type BankResolutionResult, CURRENCY_COUNTRIES, type CircuitState, type DisburseParams, type DisburseResult, FlutterwaveAdapter, type HealthConfig, type IdempotencyRecord, type IdempotencyState, type IdempotencyStore, InMemoryIdempotencyStore, InMemoryWebhookStore, type LocalLedgerRecord, type MobileMoneyDetails, MpesaDarajaAdapter, type MpesaDarajaConfig, type NameMatchResult, type OmniPayoutConfig, OmniPayoutEngine, type OnboardingLinkParams, type OnboardingLinkResult, PawaPayAdapter, PayoutAmbiguousError, type PayoutErrorCode, PayoutProviderError, type PayoutRail, type PayoutSpeed, type PayoutStatus, type PayoutStatusParams, type PayoutTelemetryEvent, PaystackAdapter, type ProviderFeeRule, type RailBalance, type RailHealth, RailHealthTracker, type RailLimit, type ReconcileOptions, type ReconciliationMatch, type ReconciliationMismatch, type ReconciliationReport, type ReconciliationSummary, type ResolveAmbiguousParams, type ResolveAmbiguousResult, type RetryConfig, type RoutingRule, type RoutingStrategy, type SettlementExportParams, type SettlementRecord, type StaleAmbiguousPayout, StripeConnectAdapter, type WebhookDeduplicationConfig, type WebhookEvent, type WebhookStore, YellowCardAdapter, canTransitionStatus, classifyProviderError, constantTimeHexEqual, constantTimeStringEqual, currencyExponent, encryptMpesaInitiatorPassword, fetchWithTimeout, findStaleAmbiguous, formatSettlementsCsv, fromMinorUnits, isHttpStatusAmbiguous, matchAccountNames, normalizeMsisdn, reconcileBatch, resolveProviderCode, sanitizeBaseUrl, sleepMs, toDeterministicUuid, toMinorUnits, validateDisburseInputs, validateSafeIdentifier, withRetry };
